@@ -59,33 +59,44 @@ def parse_report(body):
 def check_content_type(header, policy=None):
     """Return True when the declared media type may carry a report."""
     policy = policy or DEFAULT_POLICY
-    declared = tuple(_text(item).lower() for item in policy.get("types", ()))
+    declared = tuple(
+        _text(item).lower()
+        for item in policy.get("content_types", DEFAULT_POLICY["content_types"])
+    )
     value = _text(header).split(";", 1)[0].strip().lower()
-    if not value:
+    if not value or not declared:
         return False
-    return not declared or value in declared
+    return value in declared
 
 
 def check_origin(report, allowed):
     """Return True when the reporting origin is acceptable."""
-    origin = _text((report or {}).get("origin", ""))
+    origin = _normalise_origin((report or {}).get("origin", ""))
     if not origin:
         return False
-    allowed = tuple(_text(item) for item in (allowed or ()))
+    allowed = tuple(_normalise_origin(item) for item in (allowed or ()))
+    allowed = tuple(item for item in allowed if item)
     if not allowed:
         return True
-    scheme = origin.split("://", 1)[0].lower()
-    return any(item.split("://", 1)[0].lower() == scheme for item in allowed)
+    return origin in allowed
 
 
 def check_size(body, policy=None):
-    """Return True when the body fits the configured byte budget."""
+    """Return True when the body fits the configured byte budget.
+
+    The measurement always uses the actual body, never a caller declared
+    length.  A list or tuple is treated as a batch and its members are
+    summed, so one budget covers the whole payload.
+    """
     policy = policy or DEFAULT_POLICY
     limit = int(policy.get("max_bytes", DEFAULT_POLICY["max_bytes"]))
     if limit <= 0:
         return True
-    declared = int(policy.get("content_length", 0) or 0)
-    return declared <= limit
+    if isinstance(body, (list, tuple)):
+        total = sum(_byte_length(item) for item in body)
+    else:
+        total = _byte_length(body)
+    return total <= limit
 
 
 def dedupe(reports):
@@ -104,16 +115,18 @@ def dedupe(reports):
 def rate_limit(store, origin, now, policy=None):
     """Account for one report from origin and report whether it may be stored.
 
-    The store keeps one bucket for the current policy window.
+    The store keeps one bucket per origin for the current policy window, so
+    every source gets its own allowance and no source can write reports
+    without bound.
     """
     policy = policy or DEFAULT_POLICY
     limit = int(policy.get("limit", DEFAULT_POLICY["limit"]))
     window = int(policy.get("window", DEFAULT_POLICY["window"]))
 
-    bucket = _bucket(store, origin, now, window)
+    bucket = _bucket(store, _text(origin), now, window)
     bucket["count"] += 1
     bucket["limited"] = bucket["count"] > limit
-    return True
+    return not bucket["limited"]
 
 
 def validate_report(report):
@@ -123,6 +136,8 @@ def validate_report(report):
 
     if not _text(report.get("type", "")):
         issues.append("missing type")
+    if not _text(report.get("directive", "")):
+        issues.append("missing directive")
     if not _text(report.get("origin", "")):
         issues.append("missing origin")
 
@@ -138,22 +153,20 @@ def report_batch(reports, store, now):
     accepted = []
     rejected = []
     issues = []
-    items = list(reports or ())
+    items = dedupe(list(reports or ()))
     if not items:
         return {"accepted": accepted, "rejected": rejected, "issues": issues}
 
-    first = items[0]
-    allowed = rate_limit(store, _text(first.get("origin", "")), now, DEFAULT_POLICY)
-
     for report in items:
+        origin = _text((report or {}).get("origin", ""))
         problems = validate_report(report)
         if problems:
             rejected.append(report)
-            issues.append({"origin": _text(report.get("origin", "")), "problems": problems})
+            issues.append({"origin": origin, "problems": problems})
             continue
-        if not allowed:
+        if not rate_limit(store, origin, now, DEFAULT_POLICY):
             rejected.append(report)
-            issues.append({"origin": _text(report.get("origin", "")), "problems": ["rate limited"]})
+            issues.append({"origin": origin, "problems": ["rate limited"]})
             continue
         accepted.append(report)
 
@@ -282,14 +295,37 @@ def _expired(start, now, window):
 
 
 def _bucket(store, origin, now, window):
-    """Return the counter bucket for the current window."""
-    bucket = store.get(_STORE_KEY)
+    """Return the counter bucket for origin in the current window."""
+    buckets = store.get(_STORE_KEY)
+    if not isinstance(buckets, dict):
+        buckets = {}
+        store[_STORE_KEY] = buckets
+    bucket = buckets.get(origin)
     if bucket is None or _expired(bucket.get("window"), now, window):
         bucket = {"origin": origin, "count": 0, "window": now}
-        store[_STORE_KEY] = bucket
+        buckets[origin] = bucket
     return bucket
 
 
 def _fingerprint(report):
     """Return the identity used to spot a repeated report."""
-    return id(report)
+    report = report or {}
+    moment = _as_datetime(report.get("time"))
+    stamp = moment.isoformat() if moment is not None else _text(report.get("time"))
+    return (
+        _text(report.get("type", "")),
+        _text(report.get("directive", "")),
+        _normalise_origin(report.get("origin", "")),
+        stamp,
+    )
+
+
+def _normalise_origin(value):
+    """Return a canonical lowercase form of an origin or url."""
+    text = _text(value)
+    if not text:
+        return ""
+    if "://" in text:
+        normalised = _origin_of(text)
+        return normalised or text.lower()
+    return text.lower()
